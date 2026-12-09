@@ -1,102 +1,51 @@
-# Capstone_ULL_HFT_FPGA_Accelerator
-This is a repository centered around my research and learnings from my final year Capstone project.
+# Ultra-Low-Latency FPGA Pipeline (Capstone Project)
 
-Core Goals for this project:
+This repository documents the architecture, research, and RTL implementation for my final-year Electrical Engineering (Honours) capstone project: designing, verifying, and benchmarking a deterministic, sub-microsecond (`< 1 µs`) FPGA hardware pipeline targeting high-frequency trading (HFT) execution gateways and real-time defence/sensor processing.
 
-1. Be able to take in complete MoldUDP64 packets, parse and filter, risk analyse, log order book, execute, feedback to risk, repeat. Tick-to-trade in <1us.
-2. Measure accurately the <1 us process
-3. Sub-350 ns wire-to-wire using RX-recovered clock domain alignment (removing RX CDC FIFOs) and hardware-timed latency histograms.
+Rather than optimizing trading strategy math, the project focuses on the deterministic hardware datapath—ingesting packed **MoldUDP64** binary streams, parsing and filtering on the fly, updating on-chip state, enforcing parallel risk/safety interlocks, and executing or aborting responses in silicon with zero OS or external DDR jitter.
 
-Here are a few lines from my overleaf document where I am collecting information so I can formulate a nice proposal.
+---
 
-These are initial descriptions, my knowledge is growing daily.
+## Project Goals
 
+* **MVP (Core Verified Pipeline):** Parse multi-message **MoldUDP64** packets (carrying a subset of NASDAQ ITCH 5.0), maintain an on-chip BRAM order book, run zero-penalty parallel risk checks with closed-loop exposure feedback, and achieve verified core-to-core execution well under `1 µs`.
+* **Target (Hardware-in-the-Loop Benchmark):** Deploy on 10GbE SFP+ hardware achieving deterministic **sub-1 µs wire-to-wire** tick-to-trade latency, measured accurately via an on-chip hardware packet generator, cycle-accurate stopwatch, and BRAM latency histograms (cross-checked on an oscilloscope).
+* **Stretch (Physical-Layer Optimization):** Push toward **sub-350 ns wire-to-wire** latency by enabling RX-recovered clock domain alignment (bypassing transceiver elastic buffers and RX CDC FIFOs) and quantifying the latency vs. timing/resource trade-off.
 
-Regarding the pipeline of the fpga:
+---
 
-The packets are recieved from the respective exchange, the data is then parsed and filtered by a single filter. My previous thought was to add a filter for each latter operation, however this leads to unnecessary complexity. From this hardware filter output, only the required parts of data are present.
-My initial thought was for this filter then to feed into the static risk checks, order book but I did not understand that there is inter dependencies within each of these processes that requires a previous part or piece of data to proceed.
-Which brings me to my next point, the critical path is the longest essential run from RX to TX, and with this being the longest essential run, if there are more than 1 run, there will be shorter runs. It is imperative that these shorter runs include Cycle Alignment or Pipeline Balancine. If my risk takes 4 clock cycles, but my order book to trade takes only 2 cycles, my order book to trade will show up 2 cycles early, therefore 2 1-bit delay flip-flops need to be added as to delay the order book to trade by 2 clocks.
-A data bus must be fed directly into the execute block, delayed by the critical path as to keep in phase, so the execute block knows what to execute on.
-Some control systems theory is showing up in my planning, as I learnt that from the execute block, there needs to be a feedback loop to risk which updates live exposure and future risk, ensuring we do not double trade a security, and 100 clocks later, ensures we dont trade something else with more money than we are now comfortable with outlaying.
+## System Architecture
 
-Multi message ethernet CRC Paradox, Collars and Fault Halt
+### 1. Shared Cut-Through Filtering & Pipeline Balancing
+Incoming exchange packets pass through **one shared hardware parser and filter** rather than duplicating separate filters for every downstream block (which adds unnecessary LUT overhead and routing congestion). Once the required fields are extracted on the fly, they fan out simultaneously to downstream modules (Order Book, Trigger/Trade logic, and parallel Risk checks).
 
-Okay so my understanding here is not quite as clear as the points before, but off the top of my head, we have 2 choices, we take the entire packet which takes 1120ns to process, wait until the final 4 bytes where we know if the data is corrupt or not. We also have the option to only read the first ~2-300 ns of data, but with this path, we don't have the option of shutting the trade down if the system decides to trade, we are simply too late. So we need to fix this. We can either trust our hardware that data is rarely corrupted, or use IPv4 header checksum (What is this??),  if any of the existing data given in the first 200ns or so is different to what we accept, kill the rest of the packet. Regarding the hardware value collars, is this implemented by setting a maximum price swing, say a packet should be ignored if the price changes by more than 2% against the last 10 packets?
-Why are we implementing a latch here? Also with layer 3.2, this occurance should be very rare, so there should be an instant stop or fault which pauses trading, what does this mean.
-This Lutram undo fifo is like a hash map? or pigeonhole, a few bits deep, 64 wide, only stores recent data?
-Also how many messages are there within a full packet of MoldUDP64
+Because downstream modules have sequential data dependencies (for example, an Order Book update must resolve before the Trigger engine evaluates the new top-of-book state), parallel branches complete in different numbers of clock cycles. Total pipeline latency is therefore bounded by the **latency-bounding branch** (the longest pipeline depth in clock cycles—distinct from the combinational *critical path* between flip-flops that limits $F_{\max}$).
 
-Understanding the job of an FPGA Engineer in this use case
+To keep all branches synchronized at the final Commit `AND` gate ("execute only if all checks output `1`"):
+* **Pipeline Balancing (Cycle Alignment):** Shorter branches are padded with flip-flop delay stages to match the latency-bounding branch (e.g., adding 2 cycles of register delay to a 2-cycle branch to align with a 4-cycle branch) so every approval bit arrives on the exact same clock edge.
+* **Phase-Aligned Payload Bus:** A parallel sideband data bus routes the parsed order parameters directly into the `Execute` block, delayed by the same cycle depth so `Execute` immediately has the corresponding payload when the Commit gate fires.
 
-I believe I have now started to understand a few of the fundamental considerations for a HFT FPGA Engineer when designing this system, or the Researcher whos strategy it is. When this packet arrives, and Andy wants to buy 100 shares at \$100, and 50 shares of his order are filled in a few milliseconds, we are not too late to act on the the original 100 share sale, however 50 shares still exist and are up for grabs, when this data is compared to the order book, we can see that the sell side has an offering of 50 shares at \$100, but the next best option when this is sold is \$99.98 at however many shares.
+### 2. Closed-Loop Risk Feedback
+Applying closed-loop control principles to hardware risk management, a direct feedback path runs from the **Commit / Execute stage back into the Risk engine**. Updating live exposure and rate-limit state immediately upon commit prevents back-to-back double-trading on packed multi-message packets and ensures subsequent triggers cannot exceed capital limits. To eliminate loop dead-time on consecutive messages inside a single MoldUDP64 frame, stateful risk checks (exposure accumulator and token-bucket rate limiter) sit directly at the Commit stage for a single-cycle feedback loop.
 
-Whether to use UDP (User Datagram Protocol) or TCP (Transmission Control Protocol)
+### 3. Live Order Book Motivation
+An ITCH market data feed is a public real-time broadcast of every order-book event, not a private offer list. For example, if a resting limit order sits on the **bid (buy) side** for 100 shares at `$100.00`, and an execution message arrives microseconds later showing 50 shares filled, we cannot intercept those 50 traded shares—but updating our on-chip book immediately shows that **50 shares remain available on the bid at `$100.00`**, and that once cleared, the next best bid drops to `$99.98`. Maintaining this exact live map in hardware allows the trigger engine to react deterministically to the next liquidity shift.
 
-There is the question of whether to use TCP (Transmission Control Protocol) vs UDP (User Datagram Protocol), due to the simplicity of UDP when compared with TCP, I plan to follow through with UDP. A full TCP stack would likely take me an entire year to complete in the first place, and while it does provide a lossless byte stream, there are communication protocols, tracking SYN and ACK handshakes, header sizes are up to 60 bytes, compared to UDP which is 8, and the complexity is very high.
+### 4. Transport Protocol Scope: MoldUDP64 (RX) & UDP vs. TCP (TX)
+* **Inbound Market Data (RX):** Exchange market data feeds (MoldUDP64) natively use multicast **UDP**.
+* **Outbound Order Entry (TX):** While production exchanges typically mandate **TCP** for order entry (e.g., OUCH/FIX), implementing a full hardware TCP Offload Engine (managing SYN/ACK handshakes, sequence tracking, sliding windows, retransmissions, and up to 60-byte headers vs. UDP's 8 bytes) is a multi-year effort on its own. To keep this 1-year capstone focused on the deterministic datapath, outbound execution frames use **UDP**.
 
-Definitions I have learnt:
+### 5. The Multi-Message Ethernet CRC Paradox & Integrity Safeguards
+Standard 1,500-byte Ethernet MTU frames can pack roughly **38 to 69+ NASDAQ ITCH messages** (up to 1,452 bytes of payload; the 16-bit MoldUDP64 count header theoretically supports up to 65,534) into a single datagram. At 10 Gbps (`0.8 ns/byte`), a full ~1,400-byte packet takes **~1,120 ns** to finish arriving on the wire—meaning the trailing 4-byte Ethernet CRC-32 arrives hundreds of nanoseconds *after* Message #1 can trigger an outbound trade (~300–450 ns):
 
-The Physical Layer is made up of the Physical Medium Attachment (PMA), SerDes (Serialiser/Deserialiser) and Physical Coding Sublayer (PCS).
+* **Store-and-Verify (Baseline):** Buffer the entire frame until the trailing CRC-32 passes. Guarantees integrity before acting, but violates the `< 1 µs` budget on packed packets.
+* **Cut-Through + Layered Defenses (Fast Path):** Continue streaming the entire packet while acting optimistically on Message #1 under `1 µs`, protected by four hardware layers:
+  1. **Early Header & Structural Validation:** Verify the 20-byte **IPv4 header checksum** by byte 34 (`~27 ns`), validate the 10-byte MoldUDP64 `Session` ID, and check `(Message Type, Message Length)` consistency per message to drop malformed frames before they mutate state.
+  2. **Hardware Value Collars:** Reject anomalous or bit-flipped prices in a single clock cycle using pre-loaded static min/max bounds or power-of-2 bit-shift thresholds (e.g., `last_price >> 5` for a 3.125% band) against the last valid BRAM price—avoiding slow division or multi-packet moving averages.
+  3. **Synchronous Sticky Fault Halt:** Because the MAC's `rx_bad_crc` flag pulses for only a single clock cycle at `TLAST`, it feeds a synchronous sticky status flip-flop (`fault_halt`). On a rare CRC error, `fault_halt` locks high and forces the Commit `AND` gate to `0`, immediately pausing all outbound trading until host software inspects the fault and clears the register.
+  4. **LUTRAM Transactional Undo Stack (LIFO):** A shallow on-chip LUTRAM stack (~64 entries deep, storing `{bram_addr, old_data}`) records every BRAM mutation during the current packet. On a clean `TLAST`, the stack pointer resets in 1 cycle; on `rx_bad_crc`, it unwinds in reverse (LIFO) order to restore exact pre-packet Order Book state.
 
-Based on this figure the MAC (Media Access Control) starts transmitting a signal. 
+---
 
-Question: What type of data does MAC send, and what does it do.
-
-The PMA generates required clocks and converts data from parallel to serial and vice versa. It supports SGMII, 10GBase-KR and up to PCIe Gen4 as well as PMA Direct. (EFINIIX, AN 063: High-Speed Transciever Design Guidelines, https://www.efinixinc.com/docs/an063-high-speed-transceiver-design-guidelines-v1.2.pdf)
-
-The actual rate at which 10Gbps data is transmitted over the medium after encoding is 10.3125 Gbps. $\frac{10~Gbps~\times 66}{64} =10.3125~Gbps$
-
-Furthermore the 10Gbase-R/KR interface operates at a clock frequency of $\frac{10312.5}{66}=156.25~$MHZ 
-
-SFP+ stands for Small Form-factor Pluggable Plus, also Enhanced Small Form-factor Pluggable, this is essential for 10Gbs, as older SFP "modules, an SFP+ module shifts signal conditioning and clock recovery onto the host FPGA itself, allowing developers to implement high-speed protocols like 10 Gigabit Ethernet or Xilinx Aurora directly inside the FPGA logic."
-
-GT stands for Gigabit Transceiver, GTH is current, up to 16Gbps.
-
-For this project, with regards to GTH, it essentially takes the 10.3125 Gbps and converts it into 64 bits that are readble and can be computed with.
-
-% --- Clocking, Timing & Signal Integrity ---
-It it important to consider the fact that in a modern FPGA many different parts run on different clock frequencies, and ensuring reliable function across the board is a key consideration. For this look into clock domain.
-
-Clock domain crossing.
-
-Metastability is important to understand, it is when a signal changes at the same time as a rising edge, it leaves a flip flop in an in between state. Neither 0 or 1. This single flip flop can lead to flow on effects through the system and lead to crashes or data corruption. 
-
-Jitter -- Very important consideration, too much means you lose the deterministic nature of your FPGA.
-
-Look into differential pairs? To avoid data corruption
-
-% --- General Hardware Terms ---
-Width refers to bit width.
-
-DDR Memory is Double Data Rate Memory.
-
-PCIe stands for Peripheral Component Interconnect Express
-
-CRC is Cyclic Redundancy Check
-
-BCD is Binary Coded Decimal
-
-RTL is Register Transfer Level
-
-TCP is Transmission Control Protocol
-
-NIC is Network Interface Card
-
-UDP stands for User Datagram Protocol 
-
-CAM stands for Content-Addressable Memory
-
-BRAM stands for Block Random Access Memory
-
-FSM stands for Finite State Machine
-
-ITCH is exchanges ultra low latency binary outbound market data protocol
-
-PCS is Physical Coding Sublayer
-
-SRAM stands for Static RAM
-
-CDC stands for Clock Domain Crossing
-
-
+## Documentation
+* [Engineering Research Notes & Hardware Reference](docs/research_notes.md) — Physical layer math, clocking/CDC notes, and protocol glossary.
